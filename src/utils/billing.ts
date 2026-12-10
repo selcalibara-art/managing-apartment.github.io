@@ -2,6 +2,9 @@ export interface RentChargeItem {
   id: string;
   description: string;
   amount: number;
+  isRollover?: boolean;
+  sourceBillId?: string;
+  sourceBillingPeriod?: string;
 }
 
 export type ApartmentUnit = string;
@@ -250,6 +253,122 @@ export function getPreviousReadingForUnit(bills: Bill[], unit: ApartmentUnit): n
     return null;
   }
   return unitBills[0].currentReading;
+}
+
+/**
+ * Formats a concise, readable period label for a rolled-over unpaid balance line item.
+ */
+export function formatRolloverPeriodLabel(bill: Bill): string {
+  const raw = (bill.billingPeriod || '').trim();
+  const stripped = raw
+    .replace(/^current\s+billing\s+period\s+/i, '')
+    .replace(/^billing\s+period\s+/i, '')
+    .replace(/^bill\s+for\s+/i, '')
+    .trim();
+  if (stripped) {
+    return stripped;
+  }
+  return formatShortMonthLabel(getBillMonthKey(bill));
+}
+
+/**
+ * Returns the newer bill into which `bill` was rolled over, if any.
+ */
+export function getBillRolloverTarget(bill: Bill, allBills: Bill[]): Bill | null {
+  if (!bill?.id) return null;
+  const target = allBills.find(
+    (other) =>
+      other.id !== bill.id &&
+      (other.rentItems || []).some(
+        (item) => item.isRollover && item.sourceBillId === bill.id && (Number(item.amount) || 0) > 0
+      )
+  );
+  return target || null;
+}
+
+/**
+ * Returns true if a bill's unpaid balance has already been carried over into a newer bill.
+ */
+export function isBillRolledOver(bill: Bill, allBills: Bill[]): boolean {
+  return getBillRolloverTarget(bill, allBills) !== null;
+}
+
+/**
+ * Returns the effective remaining balance for dashboard/aggregate totals (0 if already rolled into a newer bill).
+ */
+export function getEffectiveRemainingBalance(bill: Bill, allBills: Bill[]): number {
+  if (isBillRolledOver(bill, allBills)) {
+    return 0;
+  }
+  return getRemainingBalance(bill);
+}
+
+/**
+ * Returns the total rolled-over previous unpaid balance included inside a bill's rentItems.
+ */
+export function getRolloverTotalForBill(bill: Bill): number {
+  const sum = (bill.rentItems || [])
+    .filter((item) => item.isRollover)
+    .reduce((acc, item) => acc + (Number(item.amount) || 0), 0);
+  return Number(Math.max(0, sum).toFixed(2));
+}
+
+/**
+ * Finds all prior unrolled unpaid/partial bills for a unit and builds rollover RentChargeItems
+ * so unpaid amounts from previous month(s) automatically carry over to this month's bill
+ * without ever double-counting already rolled-over balances.
+ */
+export function getUnpaidRolloverItemsForUnit(
+  existingBills: Bill[],
+  unit: ApartmentUnit,
+  targetBillingDate?: string,
+  excludeBillId?: string
+): RentChargeItem[] {
+  const normalizedTargetDate = targetBillingDate ? formatDisplayDate(targetBillingDate) : '';
+
+  const eligiblePriorBills = existingBills
+    .filter((b) => {
+      if (!b || b.unit !== unit) return false;
+      if (excludeBillId && b.id === excludeBillId) return false;
+
+      const remaining = getRemainingBalance(b);
+      if (remaining <= 0.009) return false;
+
+      // Never pull forward a bill that was already rolled over into another bill (prevents chain double-counting)
+      const alreadyRolledIntoAnother = existingBills.some(
+        (other) =>
+          other.id !== b.id &&
+          other.id !== excludeBillId &&
+          (other.rentItems || []).some(
+            (item) => item.isRollover && item.sourceBillId === b.id && (Number(item.amount) || 0) > 0
+          )
+      );
+      if (alreadyRolledIntoAnother) return false;
+
+      // Do not roll future-dated bills backward into an earlier backdated invoice
+      if (normalizedTargetDate) {
+        const priorDate = formatDisplayDate(b.billingDate || b.createdAt);
+        if (priorDate && priorDate > normalizedTargetDate) {
+          return false;
+        }
+      }
+
+      return true;
+    })
+    .sort((a, b) => {
+      const dA = formatDisplayDate(a.billingDate || a.createdAt);
+      const dB = formatDisplayDate(b.billingDate || b.createdAt);
+      return dA.localeCompare(dB);
+    });
+
+  return eligiblePriorBills.map((priorBill) => ({
+    id: `rollover-${priorBill.id}`,
+    description: `Previous Unpaid Balance (${formatRolloverPeriodLabel(priorBill)})`,
+    amount: getRemainingBalance(priorBill),
+    isRollover: true,
+    sourceBillId: priorBill.id,
+    sourceBillingPeriod: priorBill.billingPeriod,
+  }));
 }
 
 const SHORT_MONTH_TO_NUM: Record<string, string> = {
@@ -575,7 +694,7 @@ export function computeMonthlyReport(
     const rentSum = (b.rentItems || []).reduce((acc, item) => acc + (Number(item.amount) || 0), 0);
     const due = getRoundedTotalDue(b);
     const paid = getAmountPaid(b);
-    const rem = getRemainingBalance(b);
+    const rem = monthKey === 'ALL' ? getEffectiveRemainingBalance(b, bills) : getRemainingBalance(b);
     const st = getBillPaymentStatus(b);
 
     totalConsumptionKwh += kwh;
@@ -633,7 +752,7 @@ export function computeMonthlyReport(
       uRent += (b.rentItems || []).reduce((acc, item) => acc + (Number(item.amount) || 0), 0);
       uBilled += getRoundedTotalDue(b);
       uPaid += getAmountPaid(b);
-      uRem += getRemainingBalance(b);
+      uRem += monthKey === 'ALL' ? getEffectiveRemainingBalance(b, bills) : getRemainingBalance(b);
     });
 
     const uRate = uBilled > 0 ? Number(Math.min(100, (uPaid / uBilled) * 100).toFixed(1)) : 0;
@@ -801,12 +920,14 @@ export function computeSimpleUnitStatuses(
       };
     }
 
-    const unpaidOrPartial = unitBills.filter((b) => getBillPaymentStatus(b) !== 'PAID');
+    const unpaidOrPartial = unitBills.filter(
+      (b) => getBillPaymentStatus(b) !== 'PAID' && !isBillRolledOver(b, bills)
+    );
     const primaryBill = unpaidOrPartial.length > 0 ? unpaidOrPartial[0] : unitBills[0];
     const status = getBillPaymentStatus(primaryBill);
     const totalDue = getRoundedTotalDue(primaryBill);
     const amountPaid = roundUpAmount(getAmountPaid(primaryBill));
-    const remainingBalance = roundUpAmount(getRemainingBalance(primaryBill));
+    const remainingBalance = roundUpAmount(getEffectiveRemainingBalance(primaryBill, bills));
 
     return {
       unit,

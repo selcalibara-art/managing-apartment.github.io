@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { X, Plus, Trash2, Zap, Eye, Calculator, MapPin, Building } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { X, Plus, Trash2, Zap, Eye, Calculator, MapPin, RotateCcw } from 'lucide-react';
 import {
   Bill,
   ApartmentUnit,
@@ -11,6 +11,7 @@ import {
   calculateTotalDue,
   formatCurrency,
   getPreviousReadingForUnit,
+  getUnpaidRolloverItemsForUnit,
   formatDisplayDate,
 } from '../utils/billing';
 import { CurrencyText, PesoSymbol } from './CurrencyText';
@@ -84,10 +85,15 @@ export const BillBuilderModal: React.FC<BillBuilderModalProps> = ({
       setUnit(targetUnit);
       setPropertyAddress(unitInfoMap[targetUnit]?.address || DEFAULT_PROPERTY_ADDRESS);
       setBillingPeriod(`Current Billing Period ${currentMonth}`);
-      setBillingDate(new Date().toISOString().slice(0, 10));
+      const todayIso = new Date().toISOString().slice(0, 10);
+      setBillingDate(todayIso);
 
       const defaultRent = unitInfoMap[targetUnit]?.defaultMonthlyRent || 5000;
-      setRentItems([{ id: `rent-${Date.now()}`, description: `Rent ${currentMonth}`, amount: defaultRent }]);
+      const rolloverItems = getUnpaidRolloverItemsForUnit(existingBills, targetUnit, todayIso);
+      setRentItems([
+        { id: `rent-${Date.now()}`, description: `Rent ${currentMonth}`, amount: defaultRent },
+        ...rolloverItems,
+      ]);
 
       // Check if previous reading exists
       const prevReading = getPreviousReadingForUnit(existingBills, targetUnit);
@@ -101,7 +107,7 @@ export const BillBuilderModal: React.FC<BillBuilderModalProps> = ({
     }
   }, [initialBill, defaultUnit, isOpen]);
 
-  // When unit changes for new bill, auto update rent, address, and last reading
+  // When unit changes for new bill, auto update rent, address, last reading, and previous unpaid rollover
   const handleUnitChange = (newUnit: ApartmentUnit) => {
     setUnit(newUnit);
     setPropertyAddress(unitInfoMap[newUnit]?.address || DEFAULT_PROPERTY_ADDRESS);
@@ -109,7 +115,11 @@ export const BillBuilderModal: React.FC<BillBuilderModalProps> = ({
     if (!initialBill) {
       const currentMonth = new Date().toLocaleString('en-US', { month: 'long' });
       const defaultRent = unitInfoMap[newUnit]?.defaultMonthlyRent || 4500;
-      setRentItems([{ id: `rent-${Date.now()}`, description: `Rent ${currentMonth}`, amount: defaultRent }]);
+      const rolloverItems = getUnpaidRolloverItemsForUnit(existingBills, newUnit, billingDate);
+      setRentItems([
+        { id: `rent-${Date.now()}`, description: `Rent ${currentMonth}`, amount: defaultRent },
+        ...rolloverItems,
+      ]);
 
       const prev = getPreviousReadingForUnit(existingBills, newUnit);
       if (prev !== null) {
@@ -117,7 +127,22 @@ export const BillBuilderModal: React.FC<BillBuilderModalProps> = ({
         setCurrentReading(prev);
         setAutoFilledNotice(`Auto-populated last reading (${prev.toFixed(1)}) from previous bill for ${newUnit}`);
         setTimeout(() => setAutoFilledNotice(null), 4000);
+      } else {
+        setLastReading(0);
+        setCurrentReading(0);
       }
+    }
+  };
+
+  // When invoice date changes on a new bill, refresh auto-detected rollover items while preserving manual rows
+  const handleBillingDateChange = (newDate: string) => {
+    setBillingDate(newDate);
+    if (!initialBill) {
+      const rolloverItems = getUnpaidRolloverItemsForUnit(existingBills, unit, newDate);
+      setRentItems((prev) => [
+        ...prev.filter((item) => !item.isRollover),
+        ...rolloverItems,
+      ]);
     }
   };
 
@@ -159,6 +184,38 @@ export const BillBuilderModal: React.FC<BillBuilderModalProps> = ({
         return item;
       })
     );
+  };
+
+  // Available and included unpaid rollover balances for this unit
+  const availableRollovers = useMemo(
+    () => getUnpaidRolloverItemsForUnit(existingBills, unit, billingDate, initialBill?.id),
+    [existingBills, unit, billingDate, initialBill?.id]
+  );
+
+  const missingRollovers = useMemo(
+    () =>
+      availableRollovers.filter(
+        (r) => !rentItems.some((item) => item.isRollover && item.sourceBillId === r.sourceBillId)
+      ),
+    [availableRollovers, rentItems]
+  );
+
+  const includedRolloverTotal = useMemo(
+    () =>
+      rentItems
+        .filter((item) => item.isRollover)
+        .reduce((acc, item) => acc + (Number(item.amount) || 0), 0),
+    [rentItems]
+  );
+
+  const missingRolloverTotal = useMemo(
+    () => missingRollovers.reduce((acc, item) => acc + (Number(item.amount) || 0), 0),
+    [missingRollovers]
+  );
+
+  const handleIncludeMissingRollovers = () => {
+    if (missingRollovers.length === 0) return;
+    setRentItems((prev) => [...prev, ...missingRollovers]);
   };
 
   // Computations
@@ -352,7 +409,7 @@ export const BillBuilderModal: React.FC<BillBuilderModalProps> = ({
                 <input
                   type="date"
                   value={billingDate}
-                  onChange={(e) => setBillingDate(e.target.value)}
+                  onChange={(e) => handleBillingDateChange(e.target.value)}
                   required
                   className="w-full text-xs font-medium px-3 py-2 rounded-lg border border-stone-300 focus:outline-none focus:ring-2 focus:ring-[#2C332B] bg-stone-50"
                 />
@@ -466,15 +523,58 @@ export const BillBuilderModal: React.FC<BillBuilderModalProps> = ({
                 </button>
               </div>
 
+              {includedRolloverTotal > 0 && (
+                <div
+                  className="mb-2.5 flex items-center gap-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-900"
+                  data-testid="rollover-included-banner"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  <span>
+                    <strong>Previous unpaid balance added:</strong>{' '}
+                    <CurrencyText amount={includedRolloverTotal} /> rolled over from prior bill(s).
+                  </span>
+                </div>
+              )}
+
+              {missingRollovers.length > 0 && (
+                <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg bg-stone-100 border border-amber-300/80 px-3 py-2 text-[11px] text-stone-800">
+                  <span>
+                    Unpaid balance from prior month:{' '}
+                    <strong className="text-amber-900">
+                      <CurrencyText amount={missingRolloverTotal} />
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleIncludeMissingRollovers}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-200/90 hover:bg-amber-300 text-stone-900 font-bold transition-colors cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add Rollover</span>
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-col gap-2">
                 {rentItems.map((item) => (
-                  <div key={item.id} className="flex items-center gap-2">
+                  <div
+                    key={item.id}
+                    className={`flex items-center gap-2 ${
+                      item.isRollover
+                        ? 'p-1.5 rounded-lg bg-amber-50/80 border border-amber-200/90'
+                        : ''
+                    }`}
+                  >
                     <input
                       type="text"
                       value={item.description}
                       onChange={(e) => handleRentItemChange(item.id, 'description', e.target.value)}
                       placeholder="e.g. Rent October"
-                      className="flex-1 text-xs font-medium px-3 py-2 rounded-lg border border-stone-300 focus:outline-none focus:ring-1 focus:ring-[#2C332B]"
+                      className={`flex-1 text-xs font-medium px-3 py-2 rounded-lg border focus:outline-none focus:ring-1 focus:ring-[#2C332B] ${
+                        item.isRollover
+                          ? 'border-amber-300 bg-white text-amber-950 font-semibold'
+                          : 'border-stone-300'
+                      }`}
                     />
                     <div className="relative w-28">
                       <PesoSymbol className="w-3 h-3 text-stone-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -484,14 +584,19 @@ export const BillBuilderModal: React.FC<BillBuilderModalProps> = ({
                         min="0"
                         value={item.amount}
                         onChange={(e) => handleRentItemChange(item.id, 'amount', e.target.value)}
-                        className="w-full text-xs font-semibold pl-6 pr-2 py-2 rounded-lg border border-stone-300 focus:outline-none focus:ring-1 focus:ring-[#2C332B] text-right"
+                        className={`w-full text-xs font-semibold pl-6 pr-2 py-2 rounded-lg border focus:outline-none focus:ring-1 focus:ring-[#2C332B] text-right ${
+                          item.isRollover
+                            ? 'border-amber-300 bg-white text-amber-950'
+                            : 'border-stone-300'
+                        }`}
                       />
                     </div>
-                    {rentItems.length > 1 && (
+                    {(rentItems.length > 1 || item.isRollover) && (
                       <button
                         type="button"
                         onClick={() => handleRemoveRentRow(item.id)}
-                        className="p-2 text-stone-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors"
+                        aria-label={`Remove ${item.description}`}
+                        className="p-2 text-stone-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

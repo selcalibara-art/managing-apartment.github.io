@@ -42,6 +42,10 @@ import {
   getAvailableMonths,
   getBillMonthKey,
   formatDisplayDate,
+  isBillRolledOver,
+  getBillRolloverTarget,
+  getEffectiveRemainingBalance,
+  formatRolloverPeriodLabel,
 } from './utils/billing';
 import { CurrencyText } from './components/CurrencyText';
 import {
@@ -367,8 +371,9 @@ export default function App() {
       }
       // Status filter
       const bStatus = getBillPaymentStatus(bill);
-      if (statusFilter === 'UNPAID' && bStatus === 'PAID') return false;
-      if (statusFilter === 'PARTIAL' && bStatus !== 'PARTIAL') return false;
+      const rolledOver = isBillRolledOver(bill, bills);
+      if (statusFilter === 'UNPAID' && (bStatus === 'PAID' || rolledOver)) return false;
+      if (statusFilter === 'PARTIAL' && (bStatus !== 'PARTIAL' || rolledOver)) return false;
       if (statusFilter === 'PAID' && bStatus !== 'PAID') return false;
       // Search query
       if (searchQuery.trim()) {
@@ -384,14 +389,21 @@ export default function App() {
     });
   }, [bills, selectedUnitFilter, statusFilter, searchQuery, unitInfoMap]);
 
-  // Overall Statistics (Accurately handles Partial Payments & Remaining Balances)
+  // Overall Statistics (Accurately handles Partial Payments, Remaining Balances, and Rolled-Over Bills without double-counting)
   const stats = useMemo(() => {
     const totalBills = bills.length;
-    const unpaidBills = bills.filter((b) => getBillPaymentStatus(b) !== 'PAID');
-    const partialBills = bills.filter((b) => getBillPaymentStatus(b) === 'PARTIAL');
+    const unpaidBills = bills.filter(
+      (b) => getBillPaymentStatus(b) !== 'PAID' && !isBillRolledOver(b, bills)
+    );
+    const partialBills = bills.filter(
+      (b) => getBillPaymentStatus(b) === 'PARTIAL' && !isBillRolledOver(b, bills)
+    );
     const paidBills = bills.filter((b) => getBillPaymentStatus(b) === 'PAID');
 
-    const totalUnpaidAmount = bills.reduce((acc, b) => acc + getRemainingBalance(b), 0);
+    const totalUnpaidAmount = bills.reduce(
+      (acc, b) => acc + getEffectiveRemainingBalance(b, bills),
+      0
+    );
     const totalPaidAmount = bills.reduce((acc, b) => acc + getAmountPaid(b), 0);
     const totalKwh = bills.reduce((acc, b) => acc + (b.consumptionKwh || 0), 0);
 
@@ -417,7 +429,7 @@ export default function App() {
     });
 
     bills.forEach((b) => {
-      const rem = getRemainingBalance(b);
+      const rem = getEffectiveRemainingBalance(b, bills);
       if (rem > 0) {
         if (!map[b.unit]) {
           map[b.unit] = { unpaidCount: 0, unpaidSum: 0 };
@@ -909,6 +921,7 @@ export default function App() {
               const bStatus = getBillPaymentStatus(bill);
               const amountPaid = getAmountPaid(bill);
               const remainingBalance = getRemainingBalance(bill);
+              const rolloverTarget = getBillRolloverTarget(bill, bills);
               const hasProof = hasPaymentProofDetails(bill);
 
               return (
@@ -937,12 +950,14 @@ export default function App() {
                       </p>
                     </div>
 
-                    {/* Paid / Partial / Unpaid Status Badge */}
+                    {/* Paid / Rolled Over / Partial / Unpaid Status Badge */}
                     <div className="flex flex-col items-end">
                       <span
                         className={`text-xs font-bold px-2.5 py-1 rounded-full uppercase tracking-wide flex items-center gap-1 ${
                           bStatus === 'PAID'
                             ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                            : rolloverTarget
+                            ? 'bg-stone-200 text-stone-700 border border-stone-300'
                             : bStatus === 'PARTIAL'
                             ? 'bg-amber-100 text-amber-900 border border-amber-300'
                             : 'bg-rose-100 text-rose-800 border border-rose-300'
@@ -952,6 +967,11 @@ export default function App() {
                           <>
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>PAID IN FULL</span>
+                          </>
+                        ) : rolloverTarget ? (
+                          <>
+                            <Clock className="w-3.5 h-3.5" />
+                            <span>ROLLED OVER</span>
                           </>
                         ) : bStatus === 'PARTIAL' ? (
                           <>
@@ -965,10 +985,17 @@ export default function App() {
                           </>
                         )}
                       </span>
-                      {bStatus !== 'UNPAID' && bill.paymentProof?.paymentMethod && (
-                        <span className="text-[10px] text-stone-500 font-medium mt-1">
-                          via {bill.paymentProof.paymentMethod}
+                      {rolloverTarget && bStatus !== 'PAID' ? (
+                        <span className="text-[10px] text-amber-800 font-semibold mt-1">
+                          Added to {formatRolloverPeriodLabel(rolloverTarget)}
                         </span>
+                      ) : (
+                        bStatus !== 'UNPAID' &&
+                        bill.paymentProof?.paymentMethod && (
+                          <span className="text-[10px] text-stone-500 font-medium mt-1">
+                            via {bill.paymentProof.paymentMethod}
+                          </span>
+                        )
                       )}
                     </div>
                   </div>
@@ -995,16 +1022,24 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Rent items row */}
+                    {/* Rent & rollover items row */}
                     {bill.rentItems && bill.rentItems.length > 0 && (
                       <div className="flex flex-col gap-1 px-1">
                         {bill.rentItems.map((item) => (
                           <div
                             key={item.id}
-                            className="flex justify-between items-center text-stone-600 text-[11px]"
+                            className={`flex justify-between items-center text-[11px] ${
+                              item.isRollover
+                                ? 'bg-amber-50 border border-amber-200/80 text-amber-950 font-semibold px-2 py-1 rounded-lg'
+                                : 'text-stone-600'
+                            }`}
                           >
                             <span>{item.description}:</span>
-                            <span className="font-semibold text-stone-800">
+                            <span
+                              className={`shrink-0 ml-2 ${
+                                item.isRollover ? 'font-bold text-amber-900' : 'font-semibold text-stone-800'
+                              }`}
+                            >
                               <CurrencyText amount={item.amount} />
                             </span>
                           </div>

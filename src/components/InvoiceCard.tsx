@@ -1,5 +1,10 @@
 import React, { useRef, useState } from 'react';
-import { toPng, toBlob } from 'html-to-image';
+import {
+  renderInvoiceToPngBlob,
+  downloadPngBlob,
+  buildInvoiceFilename,
+  isIosDevice,
+} from '../utils/invoiceCanvasRenderer';
 import {
   Download,
   Share2,
@@ -43,7 +48,11 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
   const cardRef = useRef<HTMLDivElement>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [downloadSuccess, setDownloadSuccess] = useState(false);
-  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [previewExport, setPreviewExport] = useState<{
+    url: string;
+    blob: Blob;
+    filename: string;
+  } | null>(null);
 
   const roundedTotalDue = getRoundedTotalDue(bill);
   const paymentStatus = getBillPaymentStatus(bill);
@@ -56,45 +65,68 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
   );
   const [copiedLink, setCopiedLink] = useState(false);
 
-  // Download high-resolution PNG using html-to-image (handles modern CSS & oklch flawlessly)
+  const closePreviewModal = () => {
+    if (previewExport?.url?.startsWith('blob:')) {
+      URL.revokeObjectURL(previewExport.url);
+    }
+    setPreviewExport(null);
+  };
+
+  const openSavePreviewModal = (blob: Blob, filename: string) => {
+    if (previewExport?.url?.startsWith('blob:')) {
+      URL.revokeObjectURL(previewExport.url);
+    }
+    const url = URL.createObjectURL(blob);
+    setPreviewExport({ url, blob, filename });
+  };
+
+  const shareMetaTitle = `Calibara Invoice - ${bill.unit}`;
+  const shareMetaText = `Here is the billing statement for ${bill.unit} (${bill.billingPeriod}). Total Amount Due: ${formatWholeCurrency(roundedTotalDue)}.`;
+
+  // Download high-resolution PNG (uses native iOS Share Sheet / Save-to-Photos modal on iPhone so Save PNG works on iOS too)
   const handleDownloadImage = async () => {
-    if (!cardRef.current) return;
     try {
       setIsExporting(true);
-      await new Promise((r) => setTimeout(r, 100));
-
-      const dataUrl = await toPng(cardRef.current, {
-        pixelRatio: 2, // 2x crispness
-        backgroundColor: '#F7F5F0',
-        cacheBust: true,
+      const blob = await renderInvoiceToPngBlob({
+        bill,
+        unitAddress: displayAddress,
+        showPaidWatermark,
+        pixelRatio: 2.5,
       });
 
-      const filename = `Calibara_Invoice_${bill.unit.replace(/\s+/g, '_')}_${bill.billingPeriod
-        .replace(/[^a-zA-Z0-9]/g, '_')
-        .slice(0, 20)}.png`;
+      const filename = buildInvoiceFilename(bill);
 
-      const link = document.createElement('a');
-      link.download = filename;
-      link.href = dataUrl;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      if (isIosDevice()) {
+        const file = new File([blob], filename, { type: 'image/png' });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          try {
+            await navigator.share({
+              files: [file],
+              title: shareMetaTitle,
+            });
+            setDownloadSuccess(true);
+            setTimeout(() => setDownloadSuccess(false), 3000);
+            return;
+          } catch (shareErr: unknown) {
+            const errName = shareErr instanceof Error ? shareErr.name : '';
+            if (errName === 'AbortError') {
+              return;
+            }
+            // iOS Safari may require a fresh tap gesture if font loading took a moment -> open Save-to-Photos modal
+            openSavePreviewModal(blob, filename);
+            return;
+          }
+        }
+        // Fallback on iOS browsers without file-share support (e.g. in-app webviews): show crisp PNG ready for Save to Photos
+        openSavePreviewModal(blob, filename);
+        return;
+      }
 
+      downloadPngBlob(blob, filename);
       setDownloadSuccess(true);
       setTimeout(() => setDownloadSuccess(false), 3000);
     } catch (err) {
       console.error('Error generating invoice image:', err);
-      try {
-        if (cardRef.current) {
-          const fallbackDataUrl = await toPng(cardRef.current, {
-            pixelRatio: 1.5,
-            backgroundColor: '#F7F5F0',
-          });
-          setPreviewImageUrl(fallbackDataUrl);
-        }
-      } catch {
-        alert('Could not generate image automatically. You can use the "Share" button or take a screenshot.');
-      }
     } finally {
       setIsExporting(false);
     }
@@ -102,37 +134,39 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
 
   // Web Share API for mobile phones (Messenger, Photos, AirDrop, etc.)
   const handleShareMobile = async () => {
-    if (!cardRef.current) return;
     try {
       setIsExporting(true);
-      await new Promise((r) => setTimeout(r, 100));
 
-      const blob = await toBlob(cardRef.current, {
-        pixelRatio: 2,
-        backgroundColor: '#F7F5F0',
-        cacheBust: true,
+      const blob = await renderInvoiceToPngBlob({
+        bill,
+        unitAddress: displayAddress,
+        showPaidWatermark,
+        pixelRatio: 2.5,
       });
 
-      setIsExporting(false);
-      if (!blob) return;
-
-      const filename = `Calibara_Invoice_${bill.unit.replace(/\s+/g, '_')}.png`;
+      const filename = buildInvoiceFilename(bill);
       const file = new File([blob], filename, { type: 'image/png' });
 
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         try {
           await navigator.share({
             files: [file],
-            title: `Calibara Invoice - ${bill.unit}`,
-            text: `Here is the billing statement for ${bill.unit} (${bill.billingPeriod}). Total Amount Due: ${formatWholeCurrency(roundedTotalDue)}.`,
+            title: shareMetaTitle,
+            text: shareMetaText,
           });
-        } catch (shareErr) {
-          console.log('Share dismissed', shareErr);
+        } catch (shareErr: unknown) {
+          const errName = shareErr instanceof Error ? shareErr.name : '';
+          if (errName !== 'AbortError') {
+            // Fresh user-gesture fallback for strict iOS Safari
+            openSavePreviewModal(blob, filename);
+          }
         }
+      } else if (isIosDevice()) {
+        openSavePreviewModal(blob, filename);
       } else if (navigator.share) {
         try {
           await navigator.share({
-            title: `Calibara Invoice - ${bill.unit}`,
+            title: shareMetaTitle,
             text: `Calibara Apartment ${bill.unit} Invoice for ${bill.billingPeriod}. Total Amount Due: ${formatWholeCurrency(roundedTotalDue)}.`,
           });
         } catch {}
@@ -148,7 +182,26 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
       }
     } catch (err) {
       console.error('Share error:', err);
+    } finally {
       setIsExporting(false);
+    }
+  };
+
+  // Synchronous tap handler inside the Save-to-Photos modal (guaranteed valid iOS user gesture)
+  const handleShareFromPreviewModal = async () => {
+    if (!previewExport) return;
+    const file = new File([previewExport.blob], previewExport.filename, { type: 'image/png' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: shareMetaTitle,
+        });
+      } catch {
+        // User dismissed share sheet
+      }
+    } else {
+      downloadPngBlob(previewExport.blob, previewExport.filename);
     }
   };
 
@@ -226,7 +279,7 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
           <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20 select-none opacity-85 rotate-[-15deg]">
             {paymentStatus === 'PARTIAL' ? (
               <div className="border-[3.5px] border-amber-700/85 rounded-xl px-5 py-2 bg-amber-50/90 backdrop-blur-2xs flex flex-col items-center shadow-lg">
-                <span className="text-2xl sm:text-3xl font-extrabold tracking-widest text-amber-800 font-sans">
+                <span className="text-xl sm:text-2xl font-extrabold tracking-widest text-amber-800 font-sans whitespace-nowrap">
                   PARTIAL PAID
                 </span>
                 <span className="text-[11px] font-bold text-amber-900 mt-0.5">
@@ -390,15 +443,31 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
               </span>
             </div>
 
-            {/* 5. Dynamic Rent / Additional items (matching reference) */}
+            {/* 5. Dynamic Rent / Additional items & Previous Unpaid Rollover rows */}
             {bill.rentItems && bill.rentItems.length > 0 ? (
               bill.rentItems.map((item) => (
                 <div
                   key={item.id}
-                  className="flex justify-between items-center px-3.5 py-1.5 bg-[#EFECE6]"
+                  className={`flex justify-between items-center gap-3 px-3.5 py-1.5 ${
+                    item.isRollover ? 'bg-[#F5EBD6] text-[#5A3A12]' : 'bg-[#EFECE6]'
+                  }`}
                 >
-                  <span className="font-medium text-[#2C332B]">{item.description}</span>
-                  <span className="font-semibold text-[#2C332B]">
+                  <span
+                    className={
+                      item.isRollover
+                        ? 'font-bold text-[#5A3A12]'
+                        : 'font-medium text-[#2C332B]'
+                    }
+                  >
+                    {item.description}
+                  </span>
+                  <span
+                    className={`shrink-0 ${
+                      item.isRollover
+                        ? 'font-bold text-[#5A3A12]'
+                        : 'font-semibold text-[#2C332B]'
+                    }`}
+                  >
                     <CurrencyText amount={item.amount} />
                   </span>
                 </div>
@@ -582,8 +651,8 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
         </div>
       )}
 
-      {/* Mobile/Fallback Preview Image Modal */}
-      {previewImageUrl && (
+      {/* Mobile/iPhone Save-to-Photos Preview Modal */}
+      {previewExport && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-sm w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
             <div className="p-3 bg-[#2C332B] text-white flex justify-between items-center text-xs font-semibold">
@@ -592,7 +661,9 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
                 <span>Invoice Ready to Save</span>
               </span>
               <button
-                onClick={() => setPreviewImageUrl(null)}
+                type="button"
+                onClick={closePreviewModal}
+                aria-label="Close invoice preview"
                 className="text-stone-300 hover:text-white cursor-pointer px-2 py-0.5"
               >
                 ✕
@@ -600,18 +671,27 @@ export const InvoiceCard: React.FC<InvoiceCardProps> = ({
             </div>
             <div className="p-3 overflow-y-auto flex flex-col items-center">
               <img
-                src={previewImageUrl}
+                src={previewExport.url}
                 alt="Generated Invoice"
-                className="w-full rounded shadow-md border border-stone-200"
+                className="max-h-[58vh] w-auto max-w-full object-contain rounded shadow-md border border-stone-200"
               />
-              <p className="text-xs text-stone-600 mt-3 text-center">
-                👉 <strong>Tap and hold image</strong> to save directly to your phone's Photos / Gallery, or right-click to copy image.
+              <p className="text-xs text-stone-600 mt-2.5 text-center leading-snug">
+                Tap <strong>Save to Photos</strong> below, or press and hold the image to save directly to your iPhone Photos.
               </p>
             </div>
-            <div className="p-3 bg-stone-100 border-t flex justify-end">
+            <div className="p-3 bg-stone-100 border-t flex items-center justify-between gap-2">
               <button
-                onClick={() => setPreviewImageUrl(null)}
-                className="px-4 py-1.5 bg-[#2C332B] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                type="button"
+                onClick={handleShareFromPreviewModal}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-amber-400 text-stone-950 hover:bg-amber-300 text-xs font-bold rounded-lg cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Save to Photos / Share</span>
+              </button>
+              <button
+                type="button"
+                onClick={closePreviewModal}
+                className="px-4 py-2 bg-[#2C332B] text-white text-xs font-semibold rounded-lg cursor-pointer"
               >
                 Done
               </button>
